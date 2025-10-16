@@ -1,0 +1,19 @@
+[profile.default]
+src = 'src'
+out = 'out'
+libs = ['lib']
+
+remappings = [
+    'solady/=lib/solady/src/',
+    '@uniswap/v4-core/=lib/v4-core/src/',
+    '@uniswap/v4-periphery/=lib/v4-periphery/src/',
+    'v4-router/=lib/v4-router/src/',
+    'permit2/=lib/v4-periphery/lib/permit2/src/',
+    '@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/',
+    'forge-std/=lib/forge-std/src/',
+    'v4-core/=lib/v4-core/src/src/',
+    'v4-periphery/=lib/v4-periphery/src/src/',
+    '@v4/=lib/v4-core/src/',
+    '@permit2/=lib/v4-periphery/lib/permit2/src/',
+    '@permit2/interfaces/=lib/v4-periphery/lib/permit2/src/src/interfaces/'
+]
