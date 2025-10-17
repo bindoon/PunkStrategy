@@ -1,69 +1,7 @@
 # PunkStrategy 产品文档
+https://www.punkstrategy.fun/
 
-## 用例图
 
-```mermaid
-%%{init: {'theme':'base', 'themeVariables': { 'fontSize':'16px'}}}%%
-graph TB
-    subgraph Actors["参与者"]
-        Owner["Owner<br/>(合约所有者)"]
-        Trader["Trader<br/>(交易者)"]
-        Bot["Bot/User<br/>(机器人/用户)"]
-        Buyer["Punk Buyer<br/>(Punk购买者)"]
-    end
-
-    subgraph System["PunkStrategy 系统"]
-        Init["初始化流动性<br/>loadLiquidity()"]
-        AddFees["累积交易费用<br/>addFees()"]
-        BuyPunk["购买并转售Punk<br/>buyPunkAndRelist()"]
-        ProcessSale["处理Punk销售<br/>processPunkSale()"]
-        SetReward["设置奖励<br/>setReward()"]
-        SetMultiplier["设置价格乘数<br/>setPriceMultiplier()"]
-        Withdraw["提取ETH<br/>transferEther()"]
-    end
-
-    subgraph External["外部系统"]
-        UV4["Uniswap V4<br/>(DEX)"]
-        PunksMarket["CryptoPunks Market<br/>(NFT市场)"]
-        Hook["PunkStrategy Hook<br/>(交易钩子)"]
-    end
-
-    %% Owner 用例
-    Owner -->|1. 部署后初始化| Init
-    Owner -->|管理| SetReward
-    Owner -->|管理| SetMultiplier
-    Owner -->|紧急操作| Withdraw
-
-    %% Trader 用例
-    Trader -->|在DEX交易| UV4
-    UV4 -->|产生费用| Hook
-    Hook -->|转移80%费用| AddFees
-
-    %% Bot/User 用例
-    Bot -->|触发购买| BuyPunk
-    Bot -->|触发销毁| ProcessSale
-    
-    %% Punk Buyer 用例
-    Buyer -->|购买转售Punk| PunksMarket
-    
-    %% 系统交互
-    Init -.->|添加流动性| UV4
-    BuyPunk -.->|购买Punk| PunksMarket
-    BuyPunk -.->|重新挂单| PunksMarket
-    ProcessSale -.->|购买代币| UV4
-    ProcessSale -.->|销毁代币| System
-
-    %% 样式
-    classDef ownerClass fill:#ff6b6b,stroke:#c92a2a,stroke-width:2px,color:#fff
-    classDef userClass fill:#4ecdc4,stroke:#0e918c,stroke-width:2px,color:#fff
-    classDef systemClass fill:#95e1d3,stroke:#38ada9,stroke-width:2px
-    classDef externalClass fill:#ffd93d,stroke:#f5b700,stroke-width:2px
-    
-    class Owner ownerClass
-    class Trader,Bot,Buyer userClass
-    class Init,AddFees,BuyPunk,ProcessSale,SetReward,SetMultiplier,Withdraw systemClass
-    class UV4,PunksMarket,Hook externalClass
-```
 
 ## 1. 项目概述
 
@@ -93,8 +31,21 @@ PunkStrategy 是一个基于 Uniswap V4 构建的创新 DeFi 协议，它将加�
 
 ### 2.1 主要合约
 
-- `PunkStrategy.sol`: 核心协议合约，包含所有主要逻辑
-- `Interfaces.sol`: 定义了项目中使用的各种接口
+- **`PunkStrategy.sol`**: 核心协议合约，包含所有主要逻辑
+  - ERC20 代币实现（PNKSTR）
+  - Punk 购买和转售机制
+  - 代币销毁逻辑
+  - 费用管理
+
+- **`PunkStrategyHook.sol`**: Uniswap V4 Hook 合约
+  - 交易拦截和费用收取
+  - 费用分配（80% 协议 / 20% 团队）
+  - 费用冷却期管理
+  - 与 PunkStrategy 的状态同步
+
+- **`Interfaces.sol`**: 定义了项目中使用的各种接口
+  - `IPunks`: CryptoPunks 合约接口
+  - `IPunkStrategyHook`: Hook 合约接口
 
 ### 2.2 外部依赖
 
@@ -128,20 +79,191 @@ uint128 liquidity = 158372218983990412488087;
 
 ### 3.2 交易费用累积机制
 
+#### 3.2.1 费用收取逻辑
+
+**重要说明**：手续费不是全部交易金额，而是交易金额的一个百分比（类似交易税）。
+
+**示例**：用户用 10 ETH 购买 PNKSTR
+```
+用户支付: 10 ETH
+├─ 实际用于购买代币: 9.9 ETH (99%)
+└─ 手续费: 0.1 ETH (1%)  ← Hook 收取的部分
+    ├─ 协议收入 (80%): 0.08 ETH → PunkStrategy
+    └─ 团队收入 (20%): 0.02 ETH → 团队地址
+```
+
+#### 3.2.2 Hook 合约实现
+
+**函数**：`PunkStrategyHook.beforeSwap()`
+
+**触发时机**：每次用户在 Uniswap V4 交易 PNKSTR 时自动触发
+
+**详细流程**：
+
+```mermaid
+sequenceDiagram
+    participant User as 用户
+    participant UV4 as Uniswap V4
+    participant Hook as PunkStrategyHook
+    participant PS as PunkStrategy
+    participant Team as 团队地址
+
+    User->>UV4: swap(10 ETH → PNKSTR)
+    UV4->>Hook: beforeSwap(params)
+    
+    Note over Hook: 1. 获取交易金额<br/>swapAmount = 10 ETH
+    
+    Note over Hook: 2. 计算手续费<br/>totalFee = 10 × 1% = 0.1 ETH
+    
+    Note over Hook: 3. 分配手续费<br/>protocolFee = 0.08 ETH<br/>teamFee = 0.02 ETH
+    
+    Hook->>PS: addFees() + 0.08 ETH
+    PS->>PS: currentFees += 0.08 ETH
+    
+    Hook->>Team: transfer 0.02 ETH
+    
+    Note over UV4: 4. 继续交易<br/>实际交换 9.9 ETH
+    
+    UV4-->>User: 返回 PNKSTR
+```
+
+**代码实现**：
+
+```solidity
+// 在 PunkStrategyHook.sol 中
+function beforeSwap(
+    address,
+    PoolKey calldata,
+    IPoolManager.SwapParams calldata params,
+    bytes calldata
+) external override returns (bytes4, BeforeSwapDelta, uint24) {
+    // 检查是否在费用冷却期
+    if (block.timestamp < feeCooldownEndTime) {
+        return (BaseHook.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
+    }
+
+    // 1. 获取交易金额（取绝对值）
+    uint256 swapAmount = params.amountSpecified < 0 
+        ? uint256(-params.amountSpecified) 
+        : uint256(params.amountSpecified);
+    // 示例: swapAmount = 10 ETH
+
+    // 2. 计算手续费（1%）
+    uint256 totalFee = (swapAmount * swapFeePercent) / 10000;
+    // totalFee = 10 ETH * 100 / 10000 = 0.1 ETH
+
+    if (totalFee > 0) {
+        // 3. 分配手续费
+        uint256 protocolFee = (totalFee * protocolFeeShare) / 10000;
+        // protocolFee = 0.1 ETH * 8000 / 10000 = 0.08 ETH
+        
+        uint256 teamFee = (totalFee * teamFeeShare) / 10000;
+        // teamFee = 0.1 ETH * 2000 / 10000 = 0.02 ETH
+
+        // 4. 转账给 PunkStrategy
+        if (protocolFee > 0) {
+            IPunkStrategy(punkStrategy).addFees{value: protocolFee}();
+        }
+
+        // 5. 转账给团队
+        if (teamFee > 0) {
+            SafeTransferLib.forceSafeTransferETH(teamAddress, teamFee);
+        }
+
+        emit SwapFeeCollected(protocolFee, teamFee);
+    }
+
+    return (BaseHook.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
+}
+```
+
+#### 3.2.3 PunkStrategy 接收函数
+
 **函数**：`addFees()`
 
 **触发方**：Hook 合约或 Owner
 
-**流程**：
-1. 用户在 Uniswap V4 上交易 PNKSTR
-2. Hook 合约捕获交易事件并收取手续费
-3. Hook 合约将 80% 的手续费发送给 PunkStrategy 合约
-4. 费用累积在 `currentFees` 变量中
-5. 这些费用作为购买 Punk 的资金池
+**实现**：
+```solidity
+function addFees() external payable {
+    if (msg.sender != hookAddress && msg.sender != owner()) 
+        revert OnlyHook();
+    currentFees += msg.value;
+}
+```
 
-**费用分配**：
+#### 3.2.4 费用累积示例
+
+**多次交易的累积效果**：
+
+```javascript
+// 初始状态
+currentFees = 0 ETH
+
+// 交易 1: 用户 A 用 10 ETH 购买 PNKSTR
+手续费: 10 × 1% = 0.1 ETH
+协议收入: 0.1 × 80% = 0.08 ETH
+currentFees = 0 + 0.08 = 0.08 ETH
+
+// 交易 2: 用户 B 用 5 ETH 购买 PNKSTR
+手续费: 5 × 1% = 0.05 ETH
+协议收入: 0.05 × 80% = 0.04 ETH
+currentFees = 0.08 + 0.04 = 0.12 ETH
+
+// 交易 3: 用户 C 用 20 ETH 出售 PNKSTR（获得 ETH）
+手续费: 20 × 1% = 0.2 ETH
+协议收入: 0.2 × 80% = 0.16 ETH
+currentFees = 0.12 + 0.16 = 0.28 ETH
+
+// ... 持续累积 ...
+
+// 当 currentFees 达到足够金额（如 10 ETH）
+// Bot 可以调用 buyPunkAndRelist() 购买 Punk
+```
+
+#### 3.2.5 费用参数配置
+
+**可调整参数**（在 Hook 合约中）：
+
+| 参数 | 默认值 | 说明 | 调整函数 |
+|------|--------|------|----------|
+| `swapFeePercent` | 100 (1%) | 交易手续费率 | `setFeeParameters()` |
+| `protocolFeeShare` | 8000 (80%) | 协议分成比例 | `setFeeParameters()` |
+| `teamFeeShare` | 2000 (20%) | 团队分成比例 | `setFeeParameters()` |
+
+**调整示例**：
+```solidity
+// 将手续费率提高到 1.5%，协议分成提高到 85%
+hook.setFeeParameters(
+    150,   // 1.5% 手续费
+    8500,  // 85% 给协议
+    1500   // 15% 给团队
+);
+```
+
+#### 3.2.6 与传统 DEX 对比
+
+```
+传统 Uniswap V2/V3:
+├─ LP 手续费: 0.3% (归流动性提供者)
+└─ 协议手续费: 0% (可选开启)
+
+PunkStrategy (Uniswap V4 + Hook):
+├─ LP 手续费: 0% (在 loadLiquidity 中设置 lpFee = 0)
+└─ Hook 手续费: 1%
+    ├─ 协议: 0.8% (用于购买 Punk 和销毁代币)
+    └─ 团队: 0.2% (运营成本)
+```
+
+**优势**：
+- ✅ 所有手续费都有明确用途（不是简单分给 LP）
+- ✅ 协议费用直接用于代币销毁，增加持有者价值
+- ✅ 透明的费用分配机制
+- ✅ 可根据市场情况灵活调整
+
+**费用分配流向**：
 - 80% → PunkStrategy 合约（用于 Punk 购买）
-- 20% → 团队地址
+- 20% → 团队地址（用于运营和开发）
 
 ### 3.3 Punk 自动购买和转售机制
 
@@ -349,182 +471,177 @@ function canProcessPunkSale() external view returns (bool) {
 - 当返回 `true` 时，表示可以调用 `processPunkSale()`
 - 避免无效交易，节省 gas
 
-## 4. 关键参数和配置
+## 图
 
-### 4.1 不可变常量
+# 图
+## 用例图
 
-```solidity
-// 合约地址
-IPositionManager private immutable posm;      // Uniswap V4 位置管理器
-IAllowanceTransfer private immutable permit2; // Permit2 授权合约
-IUniswapV4Router04 private immutable router;  // Uniswap V4 路由器
+```mermaid
+%%{init: {'theme':'base', 'themeVariables': { 'fontSize':'16px'}}}%%
+graph TB
+    subgraph Actors["参与者"]
+        Owner["Owner<br/>(合约所有者)"]
+        Trader["Trader<br/>(交易者)"]
+        Bot["Bot/User<br/>(机器人/用户)"]
+        Buyer["Punk Buyer<br/>(Punk购买者)"]
+    end
 
-// 代币参数
-uint256 public constant MAX_SUPPLY = 1_000_000_000 * 1e18;  // 10亿代币
-address payable constant PUNKS = 0xb47e3cd837dDF8e4c57F05d70Ab865de6e193BBB;  // CryptoPunks合约
-address public constant DEADADDRESS = 0x000000000000000000000000000000000000dEaD;  // 销毁地址
+    subgraph System["PunkStrategy 系统"]
+        Init["初始化流动性<br/>loadLiquidity()"]
+        AddFees["累积交易费用<br/>addFees()"]
+        BuyPunk["购买并转售Punk<br/>buyPunkAndRelist()"]
+        ProcessSale["处理Punk销售<br/>processPunkSale()"]
+        SetReward["设置奖励<br/>setReward()"]
+        SetMultiplier["设置价格乘数<br/>setPriceMultiplier()"]
+        Withdraw["提取ETH<br/>transferEther()"]
+    end
+
+    subgraph External["外部系统"]
+        UV4["Uniswap V4<br/>(DEX)"]
+        PunksMarket["CryptoPunks Market<br/>(NFT市场)"]
+        Hook["PunkStrategy Hook<br/>(交易钩子)"]
+    end
+
+    %% Owner 用例
+    Owner -->|1. 部署后初始化| Init
+    Owner -->|管理| SetReward
+    Owner -->|管理| SetMultiplier
+    Owner -->|紧急操作| Withdraw
+
+    %% Trader 用例
+    Trader -->|在DEX交易| UV4
+    UV4 -->|产生费用| Hook
+    Hook -->|转移80%费用| AddFees
+
+    %% Bot/User 用例
+    Bot -->|触发购买| BuyPunk
+    Bot -->|触发销毁| ProcessSale
+    
+    %% Punk Buyer 用例
+    Buyer -->|购买转售Punk| PunksMarket
+    
+    %% 系统交互
+    Init -.->|添加流动性| UV4
+    BuyPunk -.->|购买Punk| PunksMarket
+    BuyPunk -.->|重新挂单| PunksMarket
+    ProcessSale -.->|购买代币| UV4
+    ProcessSale -.->|销毁代币| System
+
+    %% 样式
+    classDef ownerClass fill:#ff6b6b,stroke:#c92a2a,stroke-width:2px,color:#fff
+    classDef userClass fill:#4ecdc4,stroke:#0e918c,stroke-width:2px,color:#fff
+    classDef systemClass fill:#95e1d3,stroke:#38ada9,stroke-width:2px
+    classDef externalClass fill:#ffd93d,stroke:#f5b700,stroke-width:2px
+    
+    class Owner ownerClass
+    class Trader,Bot,Buyer userClass
+    class Init,AddFees,BuyPunk,ProcessSale,SetReward,SetMultiplier,Withdraw systemClass
+    class UV4,PunksMarket,Hook externalClass
 ```
 
-### 4.2 可配置状态变量
 
-| 变量名 | 类型 | 默认值 | 配置函数 | 说明 |
-|--------|------|--------|----------|------|
-| `hookAddress` | address | - | `loadLiquidity()` | Hook 合约地址，初始化时设置 |
-| `reward` | uint256 | 0.01 ether | `setReward()` | 调用机制函数的奖励 |
-| `priceMultiplier` | uint256 | 2000 | `setPriceMultiplier()` | Punk 转售价格乘数（基点） |
+## 系统时序图
 
-**价格乘数范围**：
-- 最小值：1100（1.1x）
-- 最大值：10000（10.0x）
-- 默认值：2000（2.0x）
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Owner as 👤 Owner
+    participant Trader as 👥 Traders
+    participant Bot as 🤖 Bot
+    participant Buyer as 💰 Punk Buyer
+    participant PS as 📜 PunkStrategy
+    participant UV4 as 🦄 Uniswap V4
+    participant PM as 🎭 CryptoPunks Market
+    participant Hook as 🪝 Hook Contract
+    participant Dead as ☠️ Dead Address
 
-### 4.3 运行时状态变量
+    rect rgb(240, 248, 255)
+        Note over Owner,PS: 阶段 1: 初始化部署
+        Owner->>PS: 部署合约(owner, posm, permit2, router)
+        activate PS
+        PS->>PS: 铸造 10 亿 PNKSTR 到合约
+        PS-->>Owner: 部署成功
+        deactivate PS
+        
+        Owner->>PS: loadLiquidity(hookAddress) {2 wei}
+        activate PS
+        PS->>UV4: 创建 ETH/PNKSTR 池
+        PS->>UV4: 添加流动性 (1 wei ETH + 10亿 PNKSTR)
+        PS->>PS: 设置 hookAddress
+        PS-->>Owner: 初始化完成
+        deactivate PS
+    end
 
-```solidity
-bool public loadingLiquidity;        // 正在加载流动性标志
-uint256 public currentFees;          // 当前累积的手续费余额
-uint256 public lastPunkSalePrice;    // 最后一次购买 Punk 的价格
+    rect rgb(240, 255, 240)
+        Note over Trader,Hook: 阶段 2: 费用累积期
+        loop 多次交易
+            Trader->>UV4: 交易 PNKSTR
+            UV4->>Hook: 收取手续费
+            Hook->>Hook: 计算分配 (80% / 20%)
+            Hook->>PS: addFees() {80% 的手续费}
+            PS->>PS: currentFees += msg.value
+        end
+        Note over PS: currentFees = 10 ETH
+    end
+
+    rect rgb(255, 250, 240)
+        Note over Bot,PM: 阶段 3: Punk 购买和转售
+        Bot->>PM: 查询市场上的 Punk
+        PM-->>Bot: Punk #7890 售价 8.5 ETH
+        
+        Bot->>PS: buyPunkAndRelist(7890)
+        activate PS
+        PS->>PM: punksOfferedForSale(7890)
+        PM-->>PS: (isForSale=true, minValue=8.5 ETH, onlySellTo=0x0)
+        PS->>PS: 检查 currentFees >= 8.5 + 0.01
+        PS->>PM: buyPunk(7890) {8.5 ETH}
+        PM->>PS: 转移 Punk #7890 所有权
+        PS->>PM: offerPunkForSale(7890, 17 ETH)
+        PS->>PS: currentFees -= 8.51 ETH
+        PS->>PS: lastPunkSalePrice = 8.5 ETH
+        PS->>Hook: punksAreAccumulating()
+        PS->>Bot: 转账 0.01 ETH 奖励
+        PS-->>Bot: 返回 8.5 ETH
+        deactivate PS
+        Note over PS: currentFees = 1.49 ETH
+    end
+
+    rect rgb(255, 240, 245)
+        Note over Buyer,Dead: 阶段 4: Punk 销售和代币销毁
+        Buyer->>PM: 购买 Punk #7890 {17 ETH}
+        PM->>PS: 转账 17 ETH
+        Note over PS: balance = 18.49 ETH<br/>currentFees = 1.49 ETH
+        
+        Bot->>PS: canProcessPunkSale()
+        PS-->>Bot: true (excessEth = 17 > 8.5)
+        
+        Bot->>PS: processPunkSale()
+        activate PS
+        PS->>PS: excessEth = 18.49 - 1.49 = 17 ETH
+        PS->>PS: 验证 17 > 8.5 (lastPunkSalePrice)
+        PS->>PS: burnAmount = 17 - 0.01 = 16.99 ETH
+        PS->>UV4: swapExactTokensForTokens {16.99 ETH}
+        activate UV4
+        UV4->>UV4: 计算可购买的 PNKSTR 数量
+        UV4->>Dead: 转账 PNKSTR 代币 (如 1,000,000 枚)
+        UV4-->>PS: Swap 完成
+        deactivate UV4
+        PS->>Hook: feeCooldown()
+        PS->>Bot: 转账 0.01 ETH 奖励
+        PS->>PS: emit ProtocolFeesFromSales(17 ETH)
+        PS-->>Bot: 返回 17 ETH
+        deactivate PS
+        Note over Dead: 1,000,000 PNKSTR 永久销毁<br/>总供应量: 999,000,000
+    end
+
+    rect rgb(248, 248, 255)
+        Note over PS,UV4: 阶段 5: 循环重复
+        Note over Trader,Dead: 系统进入下一轮循环<br/>代币价格因通缩而上涨<br/>交易活跃度提升<br/>费用继续累积...
+    end
 ```
 
-### 4.4 关键配置示例
 
-**设置更高的价格乘数（提高利润空间）**：
-```solidity
-// 设置为 3 倍
-contract.setPriceMultiplier(3000);
-```
-
-**调整奖励金额（激励或控制成本）**：
-```solidity
-// 提高奖励以吸引更多 Bot
-contract.setReward(0.02 ether);
-
-// 降低奖励以节省成本
-contract.setReward(0.005 ether);
-```
-
-## 5. 权限控制与安全
-
-### 5.1 角色和权限矩阵
-
-| 角色 | 函数 | 权限说明 |
-|------|------|----------|
-| **Owner** | `loadLiquidity()` | 初始化流动性池（仅一次） |
-| | `transferEther()` | 紧急提取 ETH |
-| | `setReward()` | 设置调用奖励金额 |
-| | `setPriceMultiplier()` | 设置 Punk 转售价格乘数 |
-| | `addFees()` | 添加交易手续费（备用权限） |
-| **Hook Contract** | `addFees()` | 添加交易手续费 |
-| **Anyone** | `buyPunkAndRelist()` | 触发 Punk 购买和转售 |
-| | `processPunkSale()` | 触发 Punk 销售处理 |
-| | `canProcessPunkSale()` | 查询是否可处理销售 |
-
-### 5.2 访问控制实现
-
-**Owner 权限**：
-```solidity
-modifier onlyOwner() {
-    _checkOwner();
-    _;
-}
-
-function _checkOwner() internal view {
-    if (msg.sender != owner()) revert Unauthorized();
-}
-```
-
-**Hook 权限**：
-```solidity
-function addFees() external payable {
-    if (msg.sender != hookAddress && msg.sender != owner()) 
-        revert OnlyHook();
-    currentFees += msg.value;
-}
-```
-
-### 5.3 安全机制
-
-**1. 重入保护**
-```solidity
-contract PunkStrategy is ReentrancyGuard {
-    function buyPunkAndRelist(uint256 punkId) 
-        external 
-        nonReentrant 
-        returns (uint256) 
-    {
-        // 函数实现
-    }
-}
-```
-
-**2. 安全转账**
-```solidity
-import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
-
-// 强制安全转账 ETH
-SafeTransferLib.forceSafeTransferETH(recipient, amount);
-```
-
-**3. 状态验证**
-- Punk 所有权验证
-- 资金充足性检查
-- 销售真实性验证
-- 参数边界检查
-
-**4. 错误处理**
-```solidity
-error WrongEthAmount();
-error OnlyHook();
-error PunkNotForSale();
-error InsufficientContractBalance();
-error NoSaleToProcess();
-error PunkNotOwned();
-error InvalidMultiplier();
-error NoPunksBoughtYet();
-```
-
-### 5.4 潜在风险和缓解措施
-
-| 风险类型 | 描述 | 缓解措施 |
-|----------|------|----------|
-| **重入攻击** | 外部调用可能导致重入 | `nonReentrant` 修饰器 |
-| **价格操纵** | Punk 价格可能被恶意抬高 | 依赖市场价格，无法单独操纵 |
-| **资金不足** | 费用不足以购买 Punk | `InsufficientContractBalance` 检查 |
-| **DOS 攻击** | 恶意占用合约资源 | 奖励机制激励快速处理 |
-| **权限滥用** | Owner 提取所有 ETH | 社区监督，可考虑时间锁 |
-| **代码漏洞** | 智能合约 bug | 审计 + 测试覆盖 |
-
-## 6. 经济模型分析
-
-### 6.1 代币经济学
-
-**总供应量**：1,000,000,000 PNKSTR（10 亿枚）
-
-**分配机制**：
-```
-┌─────────────────────────────────────┐
-│  初始分配（部署时）                     │
-├─────────────────────────────────────┤
-│  合约地址：100% (10亿)                │
-│  团队预留：0%                         │
-│  私募/公募：0%                        │
-└─────────────────────────────────────┘
-         ↓
-┌─────────────────────────────────────┐
-│  流动性部署（loadLiquidity）           │
-├─────────────────────────────────────┤
-│  Uniswap V4 池：100% (10亿)          │
-│  初始价格：1 ETH = 100M PNKSTR        │
-│  流动性深度：1 wei ETH               │
-└─────────────────────────────────────┘
-```
-
-**通缩机制**：
-- 每次 Punk 售出 → 大量代币销毁
-- 代币供应量持续减少
-- 稀缺性提升 → 理论价值增加
-
-### 6.2 资金流转图
+### 资金流转图
 
 ```mermaid
 graph LR
@@ -560,87 +677,424 @@ graph LR
     style Effect fill:#f8d7da
 ```
 
-### 6.3 价值创造路径
+### 系统时序图
 
-**Level 1: 交易费用捕获**
-```
-用户 DEX 交易 → 产生手续费 → 80% 归协议
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Owner as 👤 Owner
+    participant Trader as 👥 Traders
+    participant Bot as 🤖 Bot
+    participant Buyer as 💰 Punk Buyer
+    participant PS as 📜 PunkStrategy
+    participant UV4 as 🦄 Uniswap V4
+    participant PM as 🎭 CryptoPunks Market
+    participant Hook as 🪝 Hook Contract
+    participant Dead as ☠️ Dead Address
+
+    rect rgb(240, 248, 255)
+        Note over Owner,PS: 阶段 1: 初始化部署
+        Owner->>PS: 部署合约(owner, posm, permit2, router)
+        activate PS
+        PS->>PS: 铸造 10 亿 PNKSTR 到合约
+        PS-->>Owner: 部署成功
+        deactivate PS
+        
+        Owner->>PS: loadLiquidity(hookAddress) {2 wei}
+        activate PS
+        PS->>UV4: 创建 ETH/PNKSTR 池
+        PS->>UV4: 添加流动性 (1 wei ETH + 10亿 PNKSTR)
+        PS->>PS: 设置 hookAddress
+        PS-->>Owner: 初始化完成
+        deactivate PS
+    end
+
+    rect rgb(240, 255, 240)
+        Note over Trader,Hook: 阶段 2: 费用累积期
+        loop 多次交易
+            Trader->>UV4: 交易 PNKSTR
+            UV4->>Hook: 收取手续费
+            Hook->>Hook: 计算分配 (80% / 20%)
+            Hook->>PS: addFees() {80% 的手续费}
+            PS->>PS: currentFees += msg.value
+        end
+        Note over PS: currentFees = 10 ETH
+    end
+
+    rect rgb(255, 250, 240)
+        Note over Bot,PM: 阶段 3: Punk 购买和转售
+        Bot->>PM: 查询市场上的 Punk
+        PM-->>Bot: Punk #7890 售价 8.5 ETH
+        
+        Bot->>PS: buyPunkAndRelist(7890)
+        activate PS
+        PS->>PM: punksOfferedForSale(7890)
+        PM-->>PS: (isForSale=true, minValue=8.5 ETH, onlySellTo=0x0)
+        PS->>PS: 检查 currentFees >= 8.5 + 0.01
+        PS->>PM: buyPunk(7890) {8.5 ETH}
+        PM->>PS: 转移 Punk #7890 所有权
+        PS->>PM: offerPunkForSale(7890, 17 ETH)
+        PS->>PS: currentFees -= 8.51 ETH
+        PS->>PS: lastPunkSalePrice = 8.5 ETH
+        PS->>Hook: punksAreAccumulating()
+        PS->>Bot: 转账 0.01 ETH 奖励
+        PS-->>Bot: 返回 8.5 ETH
+        deactivate PS
+        Note over PS: currentFees = 1.49 ETH
+    end
+
+    rect rgb(255, 240, 245)
+        Note over Buyer,Dead: 阶段 4: Punk 销售和代币销毁
+        Buyer->>PM: 购买 Punk #7890 {17 ETH}
+        PM->>PS: 转账 17 ETH
+        Note over PS: balance = 18.49 ETH<br/>currentFees = 1.49 ETH
+        
+        Bot->>PS: canProcessPunkSale()
+        PS-->>Bot: true (excessEth = 17 > 8.5)
+        
+        Bot->>PS: processPunkSale()
+        activate PS
+        PS->>PS: excessEth = 18.49 - 1.49 = 17 ETH
+        PS->>PS: 验证 17 > 8.5 (lastPunkSalePrice)
+        PS->>PS: burnAmount = 17 - 0.01 = 16.99 ETH
+        PS->>UV4: swapExactTokensForTokens {16.99 ETH}
+        activate UV4
+        UV4->>UV4: 计算可购买的 PNKSTR 数量
+        UV4->>Dead: 转账 PNKSTR 代币 (如 1,000,000 枚)
+        UV4-->>PS: Swap 完成
+        deactivate UV4
+        PS->>Hook: feeCooldown()
+        PS->>Bot: 转账 0.01 ETH 奖励
+        PS->>PS: emit ProtocolFeesFromSales(17 ETH)
+        PS-->>Bot: 返回 17 ETH
+        deactivate PS
+        Note over Dead: 1,000,000 PNKSTR 永久销毁<br/>总供应量: 999,000,000
+    end
+
+    rect rgb(248, 248, 255)
+        Note over PS,UV4: 阶段 5: 循环重复
+        Note over Trader,Dead: 系统进入下一轮循环<br/>代币价格因通缩而上涨<br/>交易活跃度提升<br/>费用继续累积...
+    end
 ```
 
-**Level 2: NFT 套利收益**
-```
-以市场价 P 购买 Punk → 以 2P 价格出售 → 获得 P 利润
+
+### 合约依赖关系
+
+```mermaid
+graph TB
+    subgraph External["外部依赖"]
+        Solady[Solady<br/>- Ownable<br/>- ERC20<br/>- ReentrancyGuard<br/>- SafeTransferLib]
+        UV4Core[Uniswap V4 Core<br/>- IHooks<br/>- Currency<br/>- PoolKey<br/>- TickMath]
+        UV4Periph[Uniswap V4 Periphery<br/>- IPositionManager<br/>- Actions]
+        UV4Router[Uniswap V4 Router<br/>- IUniswapV4Router04]
+        Permit2[Permit2<br/>- IAllowanceTransfer]
+    end
+    
+    subgraph Core["核心合约"]
+        PS[PunkStrategy.sol<br/>- 主合约<br/>- ERC20 代币<br/>- Punk 交易逻辑]
+        Interfaces[Interfaces.sol<br/>- IPunks<br/>- IPunkStrategyHook]
+    end
+    
+    subgraph Hook["Hook 系统"]
+        PSHook[PunkStrategyHook<br/>- 交易拦截<br/>- 费用收集<br/>- 状态管理]
+    end
+    
+    Solady --> PS
+    UV4Core --> PS
+    UV4Periph --> PS
+    UV4Router --> PS
+    Permit2 --> PS
+    Interfaces --> PS
+    PS <--> PSHook
+    UV4Core --> PSHook
+    
+    style PS fill:#4ecdc4,stroke:#0e918c,stroke-width:3px
+    style PSHook fill:#95e1d3,stroke:#38ada9,stroke-width:2px
+    style External fill:#fff3cd
+    style Core fill:#e1f5ff
+    style Hook fill:#f8d7da
 ```
 
-**Level 3: 代币通缩效应**
-```
-Punk 销售收益 → 购买 PNKSTR → 永久销毁 → 供应减少 → 价格上涨
-```
 
-**Level 4: 价值循环增强**
-```
-代币价格上涨 → DEX 交易量增加 → 费用收入增加 → 购买更多 Punk
-```
+### 状态机模型
 
-### 6.4 收益分析模型
-
-**单次 Punk 循环收益**：
-
-假设：
-- Punk 购买价格：`P` ETH
-- 价格乘数：`M`（默认 2.0）
-- 调用奖励：`R`（默认 0.01 ETH）
-
-**收益计算**：
-```
-购买成本 = P + R
-出售收入 = P × M
-净收益 = P × M - P - R - R
-       = P × (M - 1) - 2R
-```
-
-**示例**：
-- P = 5 ETH
-- M = 2.0
-- R = 0.01 ETH
-
-```
-净收益 = 5 × (2 - 1) - 2 × 0.01
-       = 5 - 0.02
-       = 4.98 ETH
-```
-
-**代币销毁价值**：
-```
-销毁 ETH = 4.98 ETH
-购买代币数量 = 4.98 ÷ 当前价格
-销毁代币比例 = 购买数量 ÷ 当前供应量
+```mermaid
+stateDiagram-v2
+    [*] --> Deployed: 部署合约
+    Deployed --> Initialized: loadLiquidity()
+    
+    Initialized --> AccumulatingFees: addFees()
+    AccumulatingFees --> AccumulatingFees: 持续累积
+    
+    AccumulatingFees --> BuyingPunk: buyPunkAndRelist()<br/>(fees >= punk price)
+    BuyingPunk --> HoldingPunk: Punk 购买成功
+    
+    HoldingPunk --> AccumulatingFees: Punk 未售出<br/>继续累积费用
+    HoldingPunk --> PunkSold: Punk 被购买
+    
+    PunkSold --> BurningTokens: processPunkSale()
+    BurningTokens --> AccumulatingFees: 销毁完成<br/>进入下一轮
+    
+    note right of AccumulatingFees
+        等待费用充足
+        currentFees 增加
+    end note
+    
+    note right of HoldingPunk
+        Punk 挂单中
+        等待买家
+    end note
+    
+    note right of BurningTokens
+        代币销毁
+        供应量减少
+        价格上涨
+    end note
 ```
 
-### 6.5 长期经济效应
+### 数据流图
 
-**正向飞轮**：
+```mermaid
+flowchart LR
+    subgraph Input["输入"]
+        TradeFees[交易手续费]
+        BuyCall[buyPunkAndRelist 调用]
+        ProcessCall[processPunkSale 调用]
+    end
+    
+    subgraph Storage["存储状态"]
+        CurrentFees[(currentFees)]
+        LastPrice[(lastPunkSalePrice)]
+        Supply[(totalSupply)]
+    end
+    
+    subgraph Logic["业务逻辑"]
+        Validate{验证条件}
+        BuyPunk[购买 Punk]
+        Relist[重新挂单]
+        CalcBurn[计算销毁量]
+        Swap[DEX 交换]
+        Burn[销毁代币]
+    end
+    
+    subgraph Output["输出"]
+        Reward1[Bot 奖励]
+        Reward2[Bot 奖励]
+        Event[事件日志]
+    end
+    
+    TradeFees --> CurrentFees
+    BuyCall --> Validate
+    CurrentFees --> Validate
+    Validate -->|通过| BuyPunk
+    BuyPunk --> Relist
+    Relist --> LastPrice
+    BuyPunk --> Reward1
+    
+    ProcessCall --> CalcBurn
+    CurrentFees --> CalcBurn
+    CalcBurn --> Swap
+    Swap --> Burn
+    Burn --> Supply
+    Burn --> Event
+    Swap --> Reward2
+    
+    style Input fill:#e1f5ff
+    style Storage fill:#fff3cd
+    style Logic fill:#d4edda
+    style Output fill:#f8d7da
 ```
-1. 初始交易 → 费用累积
-2. 费用足够 → 购买 Punk
-3. Punk 售出 → 销毁代币
-4. 供应减少 → 价格上涨
-5. 价格上涨 → 交易活跃
-6. 回到步骤 1，循环加强
+
+
+## 6. Bot 竞争机制与经济学
+
+### 6.1 多 Bot 竞争原理
+
+#### 6.1.1 核心竞争机制
+
+虽然 `buyPunkAndRelist()` 函数是 `external`（任何人都能调用），但由于区块链的**原子性**和**状态依赖**特性，在竞争场景下只有一个 Bot 能成功获得奖励。
+
+**关键约束条件**：
+
+```solidity
+function buyPunkAndRelist(uint256 punkId) external nonReentrant returns (uint256) {
+    // 🔑 状态检查点 1: Punk 是否还在出售？
+    (bool isForSale, , , uint256 minValue, address onlySellTo) = 
+        punksContract.punksOfferedForSale(punkId);
+    if (!isForSale) revert PunkNotForSale();
+    
+    // 🔑 状态检查点 2: 费用是否充足？
+    if (currentFees < totalRequired) revert InsufficientContractBalance();
+    
+    // 🔑 状态改变 1: 购买 Punk（改变 Punk 所有权）
+    punksContract.buyPunk{value: minValue}(punkId);
+    
+    // 🔑 状态改变 2: 扣除费用
+    currentFees -= totalRequired;
+}
 ```
 
-**理论上限**：
-- 当代币价格上涨到一定程度
-- 购买 Punk 的成本相对降低
-- 可以购买更贵的 Punk
-- 销毁更多代币
-- 通缩效应加速
+#### 6.1.2 竞争场景分析
 
-**风险因素**：
-- CryptoPunks 市场流动性不足
-- Punk 价格波动过大
-- DEX 交易量不足以支撑 Punk 购买
-- 代币价格下跌导致 APR 降低
+**场景 1：多个 Bot 竞争同一个 Punk**
+
+```mermaid
+sequenceDiagram
+    participant BotA as Bot A
+    participant BotB as Bot B
+    participant Mempool as 交易池
+    participant Block as 区块
+    participant PS as PunkStrategy
+    participant Punks as CryptoPunks
+
+    BotA->>Mempool: buyPunkAndRelist(1234)<br/>Gas: 50 gwei
+    BotB->>Mempool: buyPunkAndRelist(1234)<br/>Gas: 100 gwei
+    
+    Note over Mempool: 验证者按 Gas 价格排序
+    
+    Mempool->>Block: Bot B 交易先打包<br/>(Gas 更高 ✅)
+    
+    Block->>PS: 执行 Bot B 的交易
+    PS->>Punks: buyPunk(1234)
+    Punks-->>PS: ✅ Punk #1234 所有权转移
+    PS->>PS: currentFees -= totalRequired
+    PS->>BotB: ✅ 奖励 0.01 ETH
+    
+    Note over Punks: Punk #1234 状态:<br/>owner = PunkStrategy<br/>isForSale = false
+    
+    Block->>PS: 执行 Bot A 的交易
+    PS->>Punks: punksOfferedForSale(1234)
+    Punks-->>PS: isForSale = false ❌
+    PS-->>BotA: ❌ Revert: PunkNotForSale
+    
+    Note over BotA: 交易失败<br/>损失 Gas 费
+```
+
+**结果**：
+- ✅ **Bot B**：成功获得 0.01 ETH 奖励
+- ❌ **Bot A**：失败，损失 Gas 费（约 0.002-0.005 ETH）
+
+**场景 2：多个 Bot 竞争不同的 Punk（费用充足）**
+
+```javascript
+// 初始状态
+currentFees = 50 ETH
+reward = 0.01 ETH
+
+// Bot A 调用
+buyPunkAndRelist(1234)  // Punk #1234: 10 ETH
+需要: 10.01 ETH ✅
+
+// Bot B 调用
+buyPunkAndRelist(5678)  // Punk #5678: 15 ETH
+需要: 15.01 ETH ✅
+
+// 执行顺序（按 Gas 价格）
+1. Bot B 先执行 → currentFees = 50 - 15.01 = 34.99 ETH
+2. Bot A 后执行 → currentFees = 34.99 - 10.01 = 24.98 ETH
+
+// 结果：两个 Bot 都成功！✅✅
+```
+
+**场景 3：多个 Bot 竞争但费用不足**
+
+```mermaid
+sequenceDiagram
+    participant BotA as Bot A (10.01 ETH)
+    participant BotB as Bot B (15.01 ETH)
+    participant BotC as Bot C (8.01 ETH)
+    participant Block as 区块
+    participant PS as PunkStrategy
+
+    Note over PS: currentFees = 20 ETH
+
+    BotB->>Block: Gas: 100 gwei ⭐
+    BotA->>Block: Gas: 50 gwei
+    BotC->>Block: Gas: 30 gwei
+    
+    Note over Block: 排序: B → A → C
+
+    Block->>PS: 执行 Bot B
+    PS->>PS: 20 - 15.01 = 4.99 ETH
+    PS-->>BotB: ✅ 成功
+
+    Block->>PS: 执行 Bot A
+    PS->>PS: 检查 4.99 >= 10.01? ❌
+    PS-->>BotA: ❌ InsufficientContractBalance
+
+    Block->>PS: 执行 Bot C
+    PS->>PS: 检查 4.99 >= 8.01? ❌
+    PS-->>BotC: ❌ InsufficientContractBalance
+```
+
+**结果**：只有 Bot B 成功，因为它的 Gas 价格最高且率先扣除了大部分费用。
+
+### 6.2 竞争维度
+
+#### 6.2.1 Gas 价格竞争
+
+```javascript
+// 三个 Bot 竞争同一个 Punk #1234
+
+Bot A: {
+    gasPrice: 50 gwei,
+    gasCost: 0.002 ETH,
+    priority: 3  // 最低
+}
+
+Bot B: {
+    gasPrice: 100 gwei,
+    gasCost: 0.006 ETH,
+    priority: 1  // 最高 ✅ 优先打包
+}
+
+Bot C: {
+    gasPrice: 75 gwei,
+    gasCost: 0.004 ETH,
+    priority: 2
+}
+
+// 结果：Bot B 最可能成功
+```
+
+#### 6.2.2 时间竞争
+
+```javascript
+// 如果 Gas 价格相同，按提交时间（Nonce）排序
+
+Bot A: {
+    timestamp: "10:00:00.100",
+    nonce: 5,
+    priority: 1  // 最早 ✅
+}
+
+Bot B: {
+    timestamp: "10:00:00.150",
+    nonce: 6,
+    priority: 2
+}
+```
+
+#### 6.2.3 状态依赖竞争
+
+```javascript
+// currentFees 的实时变化
+
+T0: currentFees = 50 ETH
+
+T1: Bot A 买入 10 ETH 的 Punk
+    → currentFees = 40 ETH
+
+T2: Bot B 买入 35 ETH 的 Punk
+    → 检查: 40 >= 35.01? ✅
+    → currentFees = 4.99 ETH
+
+T3: Bot C 买入 8 ETH 的 Punk
+    → 检查: 4.99 >= 8.01? ❌
+    → 交易失败
+```
+
+
 
 ## 7. 使用流程与最佳实践
 
@@ -805,425 +1259,7 @@ punkStrategy.transferEther(ownerAddress, amount);
 4. ✅ 参与社区治理（如有）
 5. ✅ 分散风险，不要过度集中
 
-## 10. 风险评估与缓解策略
-
-### 10.1 风险矩阵
-
-| 风险类别 | 风险描述 | 严重程度 | 可能性 | 优先级 | 缓解策略 |
-|----------|----------|----------|--------|--------|----------|
-| **市场风险** | CryptoPunks 价格暴跌 | 高 | 中 | 🔴 高 | 只购买流动性好的 Punk，设置最大购买价格 |
-| **流动性风险** | Punk 长期无法售出 | 中 | 低 | 🟡 中 | 动态调整价格乘数，实现重新定价功能 |
-| **资金风险** | 交易费用不足以购买 Punk | 中 | 中 | 🟡 中 | Owner 手动注入 ETH，降低购买阈值 |
-| **智能合约风险** | 代码漏洞导致资金损失 | 极高 | 低 | 🔴 高 | 专业审计，测试覆盖，bug 赏金计划 |
-| **操作风险** | Owner 恶意提取资金 | 高 | 低 | 🟡 中 | 多签钱包，时间锁，社区监督 |
-| **系统性风险** | Uniswap V4 协议问题 | 高 | 极低 | 🟢 低 | 依赖成熟协议，保持代码更新 |
-| **Oracle 风险** | 价格信息不准确 | 中 | 低 | 🟢 低 | 直接使用链上市场价格，无需预言机 |
-
-### 10.2 应急预案
-
-**场景 1：合约资金被锁定**
-```
-触发条件：Punk 长期无法售出，资金被占用
-应急措施：
-1. Owner 调用紧急函数重新定价 Punk（需添加）
-2. 如果无法售出，Owner 可以转移 Punk 到外部地址
-3. 社区投票决定是否以较低价格出售
-```
-
-**场景 2：代码发现严重漏洞**
-```
-触发条件：审计发现或白帽黑客报告漏洞
-应急措施：
-1. 立即暂停关键函数（需实现暂停机制）
-2. Owner 提取剩余资金到安全地址
-3. 部署新版本合约并迁移
-4. 补偿受影响用户
-```
-
-**场景 3：市场极端波动**
-```
-触发条件：Punk 地板价单日波动超过 50%
-应急措施：
-1. 暂停自动购买机制 24 小时
-2. Owner 重新评估价格乘数
-3. 社区讨论是否调整策略
-```
-
-### 10.3 安全最佳实践
-
-**开发阶段**：
-- ✅ 使用成熟的 Solidity 库（Solady, OpenZeppelin）
-- ✅ 遵循 Checks-Effects-Interactions 模式
-- ✅ 实现完整的错误处理
-- ✅ 添加详细的 NatSpec 注释
-
-**测试阶段**：
-- ✅ 单元测试覆盖率 > 95%
-- ✅ 集成测试覆盖所有用户流程
-- ✅ Fuzz 测试极端情况
-- ✅ 在测试网充分验证
-
-**部署阶段**：
-- ✅ 至少 2 家独立审计机构审计
-- ✅ 公开代码并启动 bug 赏金计划
-- ✅ 使用多签钱包管理 Owner 权限
-- ✅ 实现时间锁延迟关键操作
-
-**运营阶段**：
-- ✅ 实时监控合约状态和异常交易
-- ✅ 建立社区治理机制
-- ✅ 定期发布财务报告
-- ✅ 保持代码库更新
-
-## 11. 技术架构
-
-### 11.1 合约依赖关系
-
-```mermaid
-graph TB
-    subgraph External["外部依赖"]
-        Solady[Solady<br/>- Ownable<br/>- ERC20<br/>- ReentrancyGuard<br/>- SafeTransferLib]
-        UV4Core[Uniswap V4 Core<br/>- IHooks<br/>- Currency<br/>- PoolKey<br/>- TickMath]
-        UV4Periph[Uniswap V4 Periphery<br/>- IPositionManager<br/>- Actions]
-        UV4Router[Uniswap V4 Router<br/>- IUniswapV4Router04]
-        Permit2[Permit2<br/>- IAllowanceTransfer]
-    end
-    
-    subgraph Core["核心合约"]
-        PS[PunkStrategy.sol<br/>- 主合约<br/>- ERC20 代币<br/>- Punk 交易逻辑]
-        Interfaces[Interfaces.sol<br/>- IPunks<br/>- IPunkStrategyHook]
-    end
-    
-    subgraph Hook["Hook 系统"]
-        PSHook[PunkStrategyHook<br/>- 交易拦截<br/>- 费用收集<br/>- 状态管理]
-    end
-    
-    Solady --> PS
-    UV4Core --> PS
-    UV4Periph --> PS
-    UV4Router --> PS
-    Permit2 --> PS
-    Interfaces --> PS
-    PS <--> PSHook
-    UV4Core --> PSHook
-    
-    style PS fill:#4ecdc4,stroke:#0e918c,stroke-width:3px
-    style PSHook fill:#95e1d3,stroke:#38ada9,stroke-width:2px
-    style External fill:#fff3cd
-    style Core fill:#e1f5ff
-    style Hook fill:#f8d7da
-```
-
-### 11.2 关键接口定义
-
-**IPunks（CryptoPunks 接口）**：
-```solidity
-interface IPunks {
-    function punksOfferedForSale(uint256 punkIndex) 
-        external view returns (
-            bool isForSale,
-            uint256 punkIndex,
-            address seller,
-            uint256 minValue,
-            address onlySellTo
-        );
-    
-    function buyPunk(uint256 punkIndex) external payable;
-    function offerPunkForSale(uint256 punkIndex, uint256 minSalePriceInWei) external;
-    function punkIndexToAddress(uint256 punkIndex) external view returns (address);
-}
-```
-
-**IPunkStrategyHook（Hook 接口）**：
-```solidity
-interface IPunkStrategyHook {
-    function feeCooldown() external;
-    function punksAreAccumulating() external;
-}
-```
-
-### 11.3 状态机模型
-
-```mermaid
-stateDiagram-v2
-    [*] --> Deployed: 部署合约
-    Deployed --> Initialized: loadLiquidity()
-    
-    Initialized --> AccumulatingFees: addFees()
-    AccumulatingFees --> AccumulatingFees: 持续累积
-    
-    AccumulatingFees --> BuyingPunk: buyPunkAndRelist()<br/>(fees >= punk price)
-    BuyingPunk --> HoldingPunk: Punk 购买成功
-    
-    HoldingPunk --> AccumulatingFees: Punk 未售出<br/>继续累积费用
-    HoldingPunk --> PunkSold: Punk 被购买
-    
-    PunkSold --> BurningTokens: processPunkSale()
-    BurningTokens --> AccumulatingFees: 销毁完成<br/>进入下一轮
-    
-    note right of AccumulatingFees
-        等待费用充足
-        currentFees 增加
-    end note
-    
-    note right of HoldingPunk
-        Punk 挂单中
-        等待买家
-    end note
-    
-    note right of BurningTokens
-        代币销毁
-        供应量减少
-        价格上涨
-    end note
-```
-
-### 11.4 数据流图
-
-```mermaid
-flowchart LR
-    subgraph Input["输入"]
-        TradeFees[交易手续费]
-        BuyCall[buyPunkAndRelist 调用]
-        ProcessCall[processPunkSale 调用]
-    end
-    
-    subgraph Storage["存储状态"]
-        CurrentFees[(currentFees)]
-        LastPrice[(lastPunkSalePrice)]
-        Supply[(totalSupply)]
-    end
-    
-    subgraph Logic["业务逻辑"]
-        Validate{验证条件}
-        BuyPunk[购买 Punk]
-        Relist[重新挂单]
-        CalcBurn[计算销毁量]
-        Swap[DEX 交换]
-        Burn[销毁代币]
-    end
-    
-    subgraph Output["输出"]
-        Reward1[Bot 奖励]
-        Reward2[Bot 奖励]
-        Event[事件日志]
-    end
-    
-    TradeFees --> CurrentFees
-    BuyCall --> Validate
-    CurrentFees --> Validate
-    Validate -->|通过| BuyPunk
-    BuyPunk --> Relist
-    Relist --> LastPrice
-    BuyPunk --> Reward1
-    
-    ProcessCall --> CalcBurn
-    CurrentFees --> CalcBurn
-    CalcBurn --> Swap
-    Swap --> Burn
-    Burn --> Supply
-    Burn --> Event
-    Swap --> Reward2
-    
-    style Input fill:#e1f5ff
-    style Storage fill:#fff3cd
-    style Logic fill:#d4edda
-    style Output fill:#f8d7da
-```
-
-## 12. 未来发展路线图
-
-### 12.1 短期目标（1-3 个月）
-
-**Phase 1: 核心功能完善**
-- [ ] 实现动态价格乘数机制
-- [ ] 添加 Punk 重新定价功能
-- [ ] 实现暂停/恢复机制
-- [ ] 完成安全审计
-
-**Phase 2: 用户体验优化**
-- [ ] 开发 Web 前端界面
-- [ ] 实现链上数据仪表板
-- [ ] 创建 Bot 运营教程
-- [ ] 发布技术文档
-
-### 12.2 中期目标（3-6 个月）
-
-**Phase 3: 功能扩展**
-- [ ] 支持其他蓝筹 NFT（BAYC, Azuki 等）
-- [ ] 实现多 Punk 并行持有
-- [ ] 添加价格预言机集成
-- [ ] 开发移动端应用
-
-**Phase 4: 去中心化治理**
-- [ ] 引入治理代币（或使用 PNKSTR）
-- [ ] 实现参数投票机制
-- [ ] 建立 DAO 组织
-- [ ] 实现社区提案系统
-
-### 12.3 长期愿景（6-12 个月）
-
-**Phase 5: 生态扩展**
-- [ ] 跨链部署（L2, other chains）
-- [ ] NFT 借贷集成
-- [ ] 衍生品市场
-- [ ] 流动性挖矿激励
-
-**Phase 6: 协议优化**
-- [ ] Gas 优化升级
-- [ ] MEV 保护机制
-- [ ] 自动化套利策略
-- [ ] 机器学习定价模型
-
-## 13. 总结
-
-### 13.1 核心价值主张
-
-PunkStrategy 协议通过创新的"**Perpetual Punk Machine™**"机制，将 NFT 市场与 DeFi 代币经济深度融合：
-
-1. **自我维持**：通过 DEX 交易费用持续购买 NFT
-2. **价值创造**：NFT 套利产生真实收益
-3. **通缩驱动**：销售收益全部用于销毁代币
-4. **激励对齐**：任何人都可以触发机制并获得奖励
-5. **透明公开**：所有操作链上可验证
-
-### 13.2 创新点
-
-- ✨ **首创**将 CryptoPunks 交易与 ERC20 代币通缩结合
-- ✨ **去中心化运营**，无需团队持续介入
-- ✨ **正向飞轮**效应，通缩加速价值累积
-- ✨ **激励机制**吸引社区自发参与
-- ✨ **资本效率**最大化，无闲置资金
-
-### 13.3 适用场景
-
-**适合的用户**：
-- 💎 PNKSTR 代币持有者（受益于通缩）
-- 🤖 Bot 运营者（赚取奖励）
-- 🎭 CryptoPunks 爱好者（参与生态）
-- 📈 DeFi 投资者（新型通缩资产）
-
-**不适合的用户**：
-- ⚠️ 追求稳定收益的保守投资者
-- ⚠️ 不理解 NFT 和 DeFi 机制的新手
-- ⚠️ 无法承受高波动风险的用户
-
-### 13.4 成功关键因素
-
-1. **CryptoPunks 市场流动性**：足够的 Punk 在售
-2. **DEX 交易活跃度**：持续的费用收入
-3. **Bot 生态健康**：及时触发机制
-4. **社区信任度**：代币持有者的信心
-5. **代码安全性**：无重大漏洞
-
----
-
-**文档版本**：v2.0  
-**最后更新**：2025年10月16日  
-**维护者**：PunkStrategy 团队  
-**联系方式**：[GitHub](https://github.com/bindoon/PunkStrategy)
-
-## 8. 完整链路过程示例
-
-### 8.1 系统时序图
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Owner as 👤 Owner
-    participant Trader as 👥 Traders
-    participant Bot as 🤖 Bot
-    participant Buyer as 💰 Punk Buyer
-    participant PS as 📜 PunkStrategy
-    participant UV4 as 🦄 Uniswap V4
-    participant PM as 🎭 CryptoPunks Market
-    participant Hook as 🪝 Hook Contract
-    participant Dead as ☠️ Dead Address
-
-    rect rgb(240, 248, 255)
-        Note over Owner,PS: 阶段 1: 初始化部署
-        Owner->>PS: 部署合约(owner, posm, permit2, router)
-        activate PS
-        PS->>PS: 铸造 10 亿 PNKSTR 到合约
-        PS-->>Owner: 部署成功
-        deactivate PS
-        
-        Owner->>PS: loadLiquidity(hookAddress) {2 wei}
-        activate PS
-        PS->>UV4: 创建 ETH/PNKSTR 池
-        PS->>UV4: 添加流动性 (1 wei ETH + 10亿 PNKSTR)
-        PS->>PS: 设置 hookAddress
-        PS-->>Owner: 初始化完成
-        deactivate PS
-    end
-
-    rect rgb(240, 255, 240)
-        Note over Trader,Hook: 阶段 2: 费用累积期
-        loop 多次交易
-            Trader->>UV4: 交易 PNKSTR
-            UV4->>Hook: 收取手续费
-            Hook->>Hook: 计算分配 (80% / 20%)
-            Hook->>PS: addFees() {80% 的手续费}
-            PS->>PS: currentFees += msg.value
-        end
-        Note over PS: currentFees = 10 ETH
-    end
-
-    rect rgb(255, 250, 240)
-        Note over Bot,PM: 阶段 3: Punk 购买和转售
-        Bot->>PM: 查询市场上的 Punk
-        PM-->>Bot: Punk #7890 售价 8.5 ETH
-        
-        Bot->>PS: buyPunkAndRelist(7890)
-        activate PS
-        PS->>PM: punksOfferedForSale(7890)
-        PM-->>PS: (isForSale=true, minValue=8.5 ETH, onlySellTo=0x0)
-        PS->>PS: 检查 currentFees >= 8.5 + 0.01
-        PS->>PM: buyPunk(7890) {8.5 ETH}
-        PM->>PS: 转移 Punk #7890 所有权
-        PS->>PM: offerPunkForSale(7890, 17 ETH)
-        PS->>PS: currentFees -= 8.51 ETH
-        PS->>PS: lastPunkSalePrice = 8.5 ETH
-        PS->>Hook: punksAreAccumulating()
-        PS->>Bot: 转账 0.01 ETH 奖励
-        PS-->>Bot: 返回 8.5 ETH
-        deactivate PS
-        Note over PS: currentFees = 1.49 ETH
-    end
-
-    rect rgb(255, 240, 245)
-        Note over Buyer,Dead: 阶段 4: Punk 销售和代币销毁
-        Buyer->>PM: 购买 Punk #7890 {17 ETH}
-        PM->>PS: 转账 17 ETH
-        Note over PS: balance = 18.49 ETH<br/>currentFees = 1.49 ETH
-        
-        Bot->>PS: canProcessPunkSale()
-        PS-->>Bot: true (excessEth = 17 > 8.5)
-        
-        Bot->>PS: processPunkSale()
-        activate PS
-        PS->>PS: excessEth = 18.49 - 1.49 = 17 ETH
-        PS->>PS: 验证 17 > 8.5 (lastPunkSalePrice)
-        PS->>PS: burnAmount = 17 - 0.01 = 16.99 ETH
-        PS->>UV4: swapExactTokensForTokens {16.99 ETH}
-        activate UV4
-        UV4->>UV4: 计算可购买的 PNKSTR 数量
-        UV4->>Dead: 转账 PNKSTR 代币 (如 1,000,000 枚)
-        UV4-->>PS: Swap 完成
-        deactivate UV4
-        PS->>Hook: feeCooldown()
-        PS->>Bot: 转账 0.01 ETH 奖励
-        PS->>PS: emit ProtocolFeesFromSales(17 ETH)
-        PS-->>Bot: 返回 17 ETH
-        deactivate PS
-        Note over Dead: 1,000,000 PNKSTR 永久销毁<br/>总供应量: 999,000,000
-    end
-
-    rect rgb(248, 248, 255)
-        Note over PS,UV4: 阶段 5: 循环重复
-        Note over Trader,Dead: 系统进入下一轮循环<br/>代币价格因通缩而上涨<br/>交易活跃度提升<br/>费用继续累积...
-    end
-```
+## 8. 完整链路过程与案例分析
 
 ### 8.2 状态变化追踪
 
@@ -1312,9 +1348,9 @@ async function getProtocolMetrics() {
 }
 ```
 
-## 9. 实际案例深度分析
+### 8.5 实际案例：从费用累积到代币销毁
 
-### 9.1 案例背景设定
+#### 案例背景设定
 
 **市场环境**：
 - CryptoPunk #7890 在市场上公开出售
@@ -1336,9 +1372,498 @@ async function getProtocolMetrics() {
 }
 ```
 
-### 9.2 完整交易流程
+#### 第一步：费用累积
 
-#### 第一步：费用累积（已完成）
+**交易活动**：
+```
+交易 1: Trader A 买入 1000 PNKSTR → 手续费 0.5 ETH
+交易 2: Trader B 卖出 2000 PNKSTR → 手续费 1.0 ETH
+交易 3: Trader C 买入 500 PNKSTR → 手续费 0.25 ETH
+... (共 20 笔交易)
+总手续费: 12.5 ETH
+```
+
+**费用分配**：
+```
+Hook 收到：12.5 ETH
+→ 团队 (20%): 2.5 ETH
+→ 协议 (80%): 10.0 ETH
+```
+
+**状态更新**：
+```javascript
+currentFees: 0 → 10 ETH
+```
+
+(继续其他步骤...)
+
+## 12. Hook 合约详解
+
+### 12.1 PunkStrategyHook 架构
+
+**合约地址**：`0xfaaad5b731f52cdc9746f2414c823eca9b06e844`（主网部署地址）
+
+**继承关系**：
+```solidity
+contract PunkStrategyHook is BaseHook, Ownable {
+    // 实现 Uniswap V4 Hook 接口
+    // 管理费用收取和分配
+}
+```
+
+**核心职责**：
+1. 拦截所有 PNKSTR 交易
+2. 收取 1% 交易手续费
+3. 分配费用（80% 协议 / 20% 团队）
+4. 管理费用冷却期
+5. 同步协议状态
+
+### 12.2 Hook 权限位解析
+
+**地址前缀分析**：
+```
+Hook 地址: 0xfaaad5b731f52cdc9746f2414c823eca9b06e844
+前缀: 0xfaaa = 1111 1010 1010 1010 (二进制)
+```
+
+**启用的 Hook 函数**：
+```solidity
+function getHookPermissions() public pure override returns (Hooks.Permissions memory) {
+    return Hooks.Permissions({
+        beforeInitialize: true,      // ✅ 池初始化前
+        afterInitialize: true,       // ✅ 池初始化后
+        beforeAddLiquidity: true,    // ✅ 添加流动性前
+        afterAddLiquidity: false,
+        beforeRemoveLiquidity: true, // ✅ 移除流动性前
+        afterRemoveLiquidity: false,
+        beforeSwap: true,            // ✅ 交易前（核心功能）
+        afterSwap: true,             // ✅ 交易后
+        beforeDonate: false,
+        afterDonate: false,
+        beforeSwapReturnDelta: false,
+        afterSwapReturnDelta: false,
+        afterAddLiquidityReturnDelta: false,
+        afterRemoveLiquidityReturnDelta: false
+    });
+}
+```
+
+### 12.3 费用收取机制
+
+#### beforeSwap 函数详解
+
+```solidity
+function beforeSwap(
+    address,
+    PoolKey calldata,
+    IPoolManager.SwapParams calldata params,
+    bytes calldata
+) external override returns (bytes4, BeforeSwapDelta, uint24) {
+    // 步骤 1: 检查费用冷却期
+    if (block.timestamp < feeCooldownEndTime) {
+        // 冷却期内不收费，直接返回
+        return (BaseHook.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
+    }
+
+    // 步骤 2: 获取交易金额
+    uint256 swapAmount = params.amountSpecified < 0 
+        ? uint256(-params.amountSpecified) 
+        : uint256(params.amountSpecified);
+
+    // 步骤 3: 计算手续费（默认 1%）
+    uint256 totalFee = (swapAmount * swapFeePercent) / 10000;
+
+    if (totalFee > 0) {
+        // 步骤 4: 分配手续费
+        uint256 protocolFee = (totalFee * protocolFeeShare) / 10000;  // 80%
+        uint256 teamFee = (totalFee * teamFeeShare) / 10000;          // 20%
+
+        // 步骤 5: 转账给 PunkStrategy
+        if (protocolFee > 0) {
+            IPunkStrategy(punkStrategy).addFees{value: protocolFee}();
+        }
+
+        // 步骤 6: 转账给团队
+        if (teamFee > 0) {
+            SafeTransferLib.forceSafeTransferETH(teamAddress, teamFee);
+        }
+
+        emit SwapFeeCollected(protocolFee, teamFee);
+    }
+
+    return (BaseHook.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
+}
+```
+
+#### 费用计算示例
+
+**场景 1: 买入交易**
+```javascript
+// 用户用 10 ETH 购买 PNKSTR
+交易金额: 10 ETH
+手续费 (1%): 0.1 ETH
+协议收入 (80%): 0.08 ETH → PunkStrategy.currentFees
+团队收入 (20%): 0.02 ETH → teamAddress
+实际交换金额: 9.9 ETH → 获得 PNKSTR
+```
+
+**场景 2: 卖出交易**
+```javascript
+// 用户卖出 1,000,000 PNKSTR 获得 ETH
+假设能换到: 10 ETH
+手续费 (1%): 0.1 ETH
+协议收入 (80%): 0.08 ETH
+团队收入 (20%): 0.02 ETH
+用户实际收到: 9.9 ETH
+```
+
+### 12.4 状态同步机制
+
+#### punksAreAccumulating()
+
+**调用时机**：PunkStrategy 第一次购买 Punk 时
+
+**作用**：通知 Hook 合约协议已进入 Punk 累积阶段
+
+```solidity
+function punksAreAccumulating() external {
+    if (msg.sender != punkStrategy) revert OnlyPunkStrategy();
+    punksAccumulating = true;
+    emit PunksAccumulatingSet(true);
+}
+```
+
+**用途**：
+- 标记协议状态变化
+- 可用于触发不同的费用策略
+- 便于链下监控和分析
+
+#### feeCooldown()
+
+**调用时机**：PunkStrategy 处理完 Punk 销售后
+
+**作用**：设置 48 小时费用冷却期
+
+```solidity
+function feeCooldown() external {
+    if (msg.sender != punkStrategy) revert OnlyPunkStrategy();
+    feeCooldownEndTime = block.timestamp + 48 hours;
+    emit FeeCooldownSet(feeCooldownEndTime);
+}
+```
+
+**设计原因**：
+1. **价格稳定**：Punk 销售会销毁大量代币，导致价格上涨
+2. **避免抢跑**：防止 MEV 机器人在价格波动时套利
+3. **公平交易**：给普通用户 48 小时无手续费交易窗口
+4. **降低波动**：让市场有时间消化价格变化
+
+**冷却期流程**：
+```mermaid
+sequenceDiagram
+    participant PS as PunkStrategy
+    participant Hook as PunkStrategyHook
+    participant Traders as 交易者
+
+    PS->>Hook: processPunkSale() 完成
+    Hook->>Hook: feeCooldown()<br/>设置冷却期 48 小时
+    
+    rect rgb(255, 240, 240)
+        Note over Traders,Hook: 冷却期内（48 小时）
+        Traders->>Hook: 交易请求
+        Hook->>Hook: 检查 block.timestamp < feeCooldownEndTime
+        Hook-->>Traders: 不收取手续费，正常交易
+    end
+    
+    rect rgb(240, 255, 240)
+        Note over Traders,Hook: 冷却期后
+        Traders->>Hook: 交易请求
+        Hook->>Hook: 正常收取 1% 手续费
+        Hook->>PS: addFees() 转 80%
+        Hook-->>Traders: 完成交易
+    end
+```
+
+### 12.5 管理功能
+
+#### 费用参数调整
+
+```solidity
+function setFeeParameters(
+    uint256 _swapFeePercent,    // 交易费率（基点）
+    uint256 _protocolShare,      // 协议分成（基点）
+    uint256 _teamShare           // 团队分成（基点）
+) external onlyOwner {
+    // 验证分成总和为 100%
+    if (_protocolShare + _teamShare != 10000) revert InvalidFeeParameters();
+    // 验证费率不超过 10%
+    if (_swapFeePercent > 1000) revert InvalidFeeParameters();
+    
+    swapFeePercent = _swapFeePercent;
+    protocolFeeShare = _protocolShare;
+    teamFeeShare = _teamShare;
+    
+    emit FeeParametersUpdated(_swapFeePercent, _protocolShare, _teamShare);
+}
+```
+
+**调整示例**：
+```javascript
+// 提高费率到 1.5%，协议分成提高到 85%
+await hook.setFeeParameters(
+    150,   // 1.5% 交易费
+    8500,  // 85% 给协议
+    1500   // 15% 给团队
+);
+```
+
+#### 其他管理函数
+
+```solidity
+// 更新团队地址
+function setTeamAddress(address payable _newTeamAddress) external onlyOwner;
+
+// 更新 PunkStrategy 地址
+function setPunkStrategy(address _newPunkStrategy) external onlyOwner;
+
+// 手动重置 Punk 累积状态
+function resetPunksAccumulating() external onlyOwner;
+
+// 手动重置费用冷却
+function resetFeeCooldown() external onlyOwner;
+
+// 紧急提取 ETH
+function emergencyWithdraw(address payable _to, uint256 _amount) external onlyOwner;
+```
+
+### 12.6 查询函数
+
+```solidity
+// 检查是否正在收费
+function isCollectingFees() external view returns (bool) {
+    return block.timestamp >= feeCooldownEndTime;
+}
+
+// 获取冷却剩余时间
+function cooldownTimeRemaining() external view returns (uint256) {
+    if (block.timestamp >= feeCooldownEndTime) {
+        return 0;
+    }
+    return feeCooldownEndTime - block.timestamp;
+}
+```
+
+**使用示例**：
+```javascript
+// 检查当前状态
+const isCollecting = await hook.isCollectingFees();
+console.log(`正在收费: ${isCollecting}`);
+
+const remaining = await hook.cooldownTimeRemaining();
+console.log(`冷却剩余: ${remaining / 3600} 小时`);
+```
+
+### 12.7 事件日志
+
+```solidity
+event SwapFeeCollected(uint256 protocolFee, uint256 teamFee);
+event PunksAccumulatingSet(bool status);
+event FeeCooldownSet(uint256 endTime);
+event FeeParametersUpdated(uint256 swapFeePercent, uint256 protocolShare, uint256 teamShare);
+```
+
+**监听示例**：
+```javascript
+// 监听费用收取事件
+hook.on("SwapFeeCollected", (protocolFee, teamFee, event) => {
+    console.log(`收取手续费:`);
+    console.log(`  协议: ${ethers.utils.formatEther(protocolFee)} ETH`);
+    console.log(`  团队: ${ethers.utils.formatEther(teamFee)} ETH`);
+});
+
+// 监听冷却期设置
+hook.on("FeeCooldownSet", (endTime, event) => {
+    const date = new Date(endTime.toNumber() * 1000);
+    console.log(`费用冷却期设置，结束时间: ${date}`);
+});
+```
+
+### 12.8 安全机制
+
+**1. 权限控制**
+```solidity
+// 只有 PunkStrategy 可以调用
+modifier onlyPunkStrategy() {
+    if (msg.sender != punkStrategy) revert OnlyPunkStrategy();
+    _;
+}
+
+// 只有 Owner 可以调用
+modifier onlyOwner() {
+    _checkOwner();
+    _;
+}
+```
+
+**2. 参数验证**
+```solidity
+// 费用参数必须合法
+if (_protocolShare + _teamShare != 10000) revert InvalidFeeParameters();
+if (_swapFeePercent > 1000) revert InvalidFeeParameters();
+
+// 地址不能为零
+if (_newAddress == address(0)) revert ZeroAddress();
+```
+
+**3. 安全转账**
+```solidity
+// 使用 Solady 的安全转账库
+SafeTransferLib.forceSafeTransferETH(recipient, amount);
+```
+
+### 12.9 与 PunkStrategy 的交互图
+
+```mermaid
+graph TB
+    subgraph Hook["PunkStrategyHook"]
+        BS[beforeSwap<br/>收取手续费]
+        PC[punksAreAccumulating<br/>状态同步]
+        FC[feeCooldown<br/>冷却期管理]
+    end
+    
+    subgraph PS["PunkStrategy"]
+        AF[addFees<br/>接收费用]
+        BP[buyPunkAndRelist<br/>购买 Punk]
+        PP[processPunkSale<br/>处理销售]
+    end
+    
+    subgraph UV4["Uniswap V4"]
+        Swap[交易执行]
+    end
+    
+    Swap -->|触发| BS
+    BS -->|80% 费用| AF
+    BP -->|首次购买| PC
+    PP -->|销售完成| FC
+    FC -.->|48h 不收费| BS
+    
+    style BS fill:#ff6b6b
+    style AF fill:#4ecdc4
+    style FC fill:#95e1d3
+```
+
+## 8. 完整链路过程与案例分析
+
+### 8.2 状态变化追踪
+
+**时间线状态表**：
+
+| 时间点 | 事件 | currentFees | lastPunkSalePrice | 总供应量 | 合约 ETH 余额 |
+|--------|------|-------------|-------------------|----------|---------------|
+| T0 | 部署合约 | 0 | 0 | 1,000,000,000 | 0 |
+| T1 | 初始化流动性 | 0 | 0 | ~1,000,000,000 | 1 wei |
+| T2 | 累积 10 次交易费用 | 10 ETH | 0 | ~1,000,000,000 | 10 ETH |
+| T3 | 购买 Punk #7890 | 1.49 ETH | 8.5 ETH | ~1,000,000,000 | 1.49 ETH |
+| T4 | Punk #7890 被售出 | 1.49 ETH | 8.5 ETH | ~1,000,000,000 | 18.49 ETH |
+| T5 | 处理销售并销毁 | 1.48 ETH | 8.5 ETH | 999,000,000 | 1.48 ETH |
+
+### 8.3 资金流向图
+
+```mermaid
+sankey-beta
+
+%% 定义资金流向
+Traders,Uniswap V4,100
+Uniswap V4,Hook Contract,100
+Hook Contract,Team,20
+Hook Contract,PunkStrategy,80
+PunkStrategy,Buy Punk,70
+PunkStrategy,Bot Reward 1,1
+Buy Punk,CryptoPunks Market,70
+CryptoPunks Market,PunkStrategy,140
+PunkStrategy,Burn Tokens,139
+PunkStrategy,Bot Reward 2,1
+Burn Tokens,Dead Address,139
+```
+
+**说明**：
+- 假设 100 ETH 交易费用
+- 80 ETH 流入协议
+- 70 ETH 购买 Punk（假设价格）
+- Punk 以 2 倍价格售出（140 ETH）
+- 139 ETH 用于销毁代币
+- 2 ETH 作为 Bot 奖励
+
+### 8.4 关键指标监控
+
+**协议健康度指标**：
+
+```javascript
+// 实时监控脚本
+async function getProtocolMetrics() {
+    const ps = await ethers.getContractAt("PunkStrategy", PS_ADDRESS);
+    
+    return {
+        // 资金指标
+        currentFees: await ps.currentFees(),
+        contractBalance: await ethers.provider.getBalance(PS_ADDRESS),
+        
+        // 代币指标
+        totalSupply: await ps.totalSupply(),
+        deadBalance: await ps.balanceOf(DEAD_ADDRESS),
+        burnRate: (await ps.balanceOf(DEAD_ADDRESS)) / (await ps.MAX_SUPPLY()),
+        
+        // 运营指标
+        lastPunkSalePrice: await ps.lastPunkSalePrice(),
+        reward: await ps.reward(),
+        priceMultiplier: await ps.priceMultiplier(),
+        
+        // 派生指标
+        readyToBuy: await ps.currentFees() > ethers.utils.parseEther("1"),
+        canProcess: await ps.canProcessPunkSale(),
+    };
+}
+```
+
+**输出示例**：
+```json
+{
+    "currentFees": "1.49 ETH",
+    "contractBalance": "1.49 ETH",
+    "totalSupply": "999000000000000000000000000",
+    "deadBalance": "1000000000000000000000000",
+    "burnRate": "0.1%",
+    "lastPunkSalePrice": "8.5 ETH",
+    "reward": "0.01 ETH",
+    "priceMultiplier": 2000,
+    "readyToBuy": true,
+    "canProcess": false
+}
+```
+
+### 8.5 实际案例：从费用累积到代币销毁
+
+**市场环境**：
+- CryptoPunk #7890 在市场上公开出售
+- 当前售价：8.5 ETH
+- 协议设置：
+  - 奖励金额：0.01 ETH
+  - 价格乘数：2.0x (2000 基点)
+  - 当前累积费用：10 ETH
+
+**初始状态**：
+```javascript
+{
+    currentFees: 10 ETH,
+    lastPunkSalePrice: 0 ETH,
+    totalSupply: 1000000000 PNKSTR,
+    deadBalance: 0 PNKSTR,
+    contractBalance: 10 ETH,
+    pnkstrPrice: 0.00000001 ETH  // 1 ETH = 100M PNKSTR
+}
+```
+
+#### 案例背景设定
 
 **交易活动**：
 ```
@@ -1542,7 +2067,7 @@ SafeTransferLib.forceSafeTransferETH(botAddress, 0.01 ether);
 }
 ```
 
-### 9.3 经济效益分析
+### 8.6 经济效益分析
 
 #### 协议层面
 
@@ -1609,7 +2134,7 @@ Gas 成本估算:
 | 6 | 40,776,000 | 959,224,000 | 0.0000000104 | 4.2% |
 | 12 | 81,552,000 | 918,448,000 | 0.0000000109 | 9% |
 
-### 9.4 风险情景分析
+### 8.7 风险情景分析
 
 #### 情景 A：Punk 价格暴涨
 
@@ -1649,23 +2174,3 @@ Gas 成本估算:
 1. Owner 可以手动注入 ETH
 2. 调整购买策略，购买更便宜的 Punk
 3. 提高交易手续费率（Hook 层面）
-
-### 9.5 优化建议
-
-**协议层面**：
-1. ✅ 实现动态价格乘数（基于市场地板价）
-2. ✅ 添加重新定价功能（Owner 可调整已挂单 Punk 价格）
-3. ✅ 实现多 Punk 持有策略（分散风险）
-4. ✅ 添加最低费用阈值（避免购买过贵的 Punk）
-
-**Bot 层面**：
-1. ✅ 监控 Punk 地板价，选择最优购买时机
-2. ✅ 实现 Gas 优化策略（低 Gas 时执行）
-3. ✅ 批量处理多个 Punk 销售
-4. ✅ 实现失败重试机制
-
-**社区层面**：
-1. ✅ 建立 Punk 价格预言机
-2. ✅ 投票决定关键参数（价格乘数、奖励等）
-3. ✅ 透明化运营数据（链上仪表板）
-4. ✅ 建立应急预案机制

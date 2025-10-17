@@ -201,46 +201,154 @@ contract PunkStrategy is ERC20, Ownable, ReentrancyGuard {
     /// @param punkId The ID of the punk to buy and relist / 要购买和重新挂单的 Punk ID
     /// @dev Requires the punk to be for sale to anyone and sufficient fees (price + reward)
     /// @dev 要求 Punk 公开出售且有足够的费用（价格 + 奖励）
+    /// 
+    /// 【函数详解】
+    /// 这是协议的核心执行函数之一，负责从 CryptoPunks 市场购买 Punk 并以更高价格转售。
+    /// 
+    /// 【调用者激励】
+    /// - 任何人都可以调用此函数（external）
+    /// - 成功调用者将获得 reward（默认 0.01 ETH）奖励
+    /// - Bot 运营者需要链下监控 CryptoPunks 市场，选择最优 Punk 进行购买
+    /// 
+    /// 【资金来源】
+    /// - 使用 currentFees（从 Uniswap 交易中累积的手续费）支付 Punk 价格和奖励
+    /// - 不使用合约的其他 ETH 余额
+    /// 
+    /// 【竞争机制】
+    /// - 如果多个 Bot 同时调用，Gas 价格高者优先
+    /// - 一旦某个交易成功，其他交易会因为 Punk 状态改变而失败
+    /// - 失败的调用者损失 Gas 费用但不获得奖励
+    /// 
+    /// 【安全保护】
+    /// - nonReentrant：防止重入攻击
+    /// - 多重状态检查：确保 Punk 公开出售、资金充足、所有权转移成功
     function buyPunkAndRelist(uint256 punkId) external nonReentrant returns (uint256) {
+        /* ========== 步骤 1: 获取 CryptoPunks 合约实例 ========== */
+        // 连接到官方 CryptoPunks 合约（0xb47e...）
         IPunks punksContract = IPunks(PUNKS);
         
-        // Fetch punk offer details / 获取 Punk 出售详情
+        /* ========== 步骤 2: 查询 Punk 的出售状态 ========== */
+        // 从 CryptoPunks 合约读取 Punk 的挂单信息
+        // 返回值：
+        // - isForSale: 是否挂单出售
+        // - punkIndex: Punk ID（忽略）
+        // - seller: 卖家地址（忽略）
+        // - minValue: 要价（购买价格）
+        // - onlySellTo: 指定买家地址（如果为 0 则公开出售）
         (bool isForSale, , , uint256 minValue, address onlySellTo) = punksContract.punksOfferedForSale(punkId);
         
-        // Validate punk is for sale and available to anyone / 验证 Punk 公开出售且无购买限制
+        /* ========== 步骤 3: 验证 Punk 是否可购买 ========== */
+        // 检查 1: Punk 必须处于出售状态
+        // 如果 isForSale = false，说明 Punk 未挂单或已被买走
         if (!isForSale) revert PunkNotForSale();
+        
+        // 检查 2: Punk 必须公开出售（不能指定买家）
+        // 如果 onlySellTo != address(0)，说明卖家只允许特定地址购买
+        // 这种情况下本合约无法购买，因此拒绝执行
         if (onlySellTo != address(0)) revert PunkNotForSale();
         
-        // Calculate required ETH (punk price + reward) / 计算所需 ETH（Punk 价格 + 奖励）
+        /* ========== 步骤 4: 计算总成本 ========== */
+        // totalRequired = Punk 价格 + Bot 奖励
+        // 示例：如果 Punk 价格 10 ETH，奖励 0.01 ETH
+        //       则 totalRequired = 10.01 ETH
         uint256 totalRequired = minValue + reward;
         
-        // Check currentFees has sufficient balance / 检查 currentFees 余额是否充足
+        /* ========== 步骤 5: 检查资金是否充足 ========== */
+        // currentFees 是从 Uniswap 交易手续费累积的 ETH
+        // 必须有足够的余额支付 Punk 价格和 Bot 奖励
+        // 
+        // 【多 Bot 竞争关键点】
+        // 如果多个 Bot 同时调用：
+        // - Bot A 先执行 → 扣除 currentFees
+        // - Bot B 后执行 → 检查时 currentFees 已减少，可能失败
         if (currentFees < totalRequired) revert InsufficientContractBalance();
         
-        // Buy the punk / 购买 Punk
+        /* ========== 步骤 6: 购买 Punk ========== */
+        // 调用 CryptoPunks 合约的 buyPunk 函数
+        // {value: minValue} 发送 ETH 给卖家
+        // 
+        // 【原子性保证】
+        // 此操作会立即改变 Punk 的所有权状态：
+        // - owner: 卖家地址 → 本合约地址
+        // - isForSale: true → false
+        // 
+        // 【多 Bot 竞争关键点】
+        // 一旦此步骤成功，其他 Bot 的交易在步骤 2 就会失败
+        // 因为 isForSale 已变为 false
         punksContract.buyPunk{value: minValue}(punkId);
 
-        // Make sure we own it / 确保我们拥有它
+        /* ========== 步骤 7: 验证所有权转移 ========== */
+        // 双重检查确保本合约确实拥有了该 Punk
+        // 这是一个安全措施，防止 CryptoPunks 合约的异常行为
         if (punksContract.punkIndexToAddress(punkId) != address(this)) revert PunkNotOwned();
         
-        // Relist the punk at the configured multiplier price / 以配置的乘数价格重新挂单
+        /* ========== 步骤 8: 重新挂单出售 ========== */
+        // 以更高价格转售 Punk
+        // 新价格 = 购买价格 × priceMultiplier / 1000
+        // 
+        // 示例：如果 priceMultiplier = 1200（1.2x）
+        //       购买价格 = 10 ETH
+        //       转售价格 = 10 × 1200 / 1000 = 12 ETH
+        // 
+        // 【经济模型】
+        // - 价格上涨激励：买家需要支付溢价才能获得 Punk
+        // - 协议收益：12 ETH - 10 ETH = 2 ETH 利润（扣除奖励后）
+        // - 利润用途：全部用于在步骤 processPunkSale() 中购买并销毁 PNKSTR 代币
         punksContract.offerPunkForSale(punkId, minValue * priceMultiplier / 1000);
         
-        // Send reward to caller / 向调用者发送奖励
+        /* ========== 步骤 9: 支付 Bot 奖励 ========== */
+        // 立即向调用者发送奖励（默认 0.01 ETH）
+        // 使用 forceSafeTransferETH 确保转账成功
+        // 
+        // 【激励机制】
+        // - 成功调用者获得固定奖励
+        // - 失败调用者损失 Gas 费（约 0.002-0.01 ETH）
+        // - 这鼓励 Bot 使用更高 Gas 价格抢先执行
         SafeTransferLib.forceSafeTransferETH(msg.sender, reward);
         
-        // Deduct spent fees from currentFees / 从 currentFees 中扣除花费的费用
+        /* ========== 步骤 10: 扣除费用 ========== */
+        // 从 currentFees 中减去花费的总金额
+        // currentFees -= (Punk 价格 + Bot 奖励)
+        // 
+        // 【状态同步】
+        // 这个扣除操作会影响后续的交易：
+        // - 如果 currentFees 降低过多，后续的 buyPunkAndRelist 调用可能失败
+        // - 这是自然的资金管理机制，防止过度支出
         currentFees -= totalRequired;
 
-        // If this is the first punk purchase, update hook state / 如果这是第一次购买 Punk，更新 hook 状态
+        /* ========== 步骤 11: 更新 Hook 状态（仅首次）========== */
+        // 如果这是协议的第一次 Punk 购买，通知 Hook 合约
+        // lastPunkSalePrice == 0 表示从未购买过 Punk
+        // 
+        // 【Hook 同步】
+        // punksAreAccumulating() 会触发 Hook 合约：
+        // - 开始收取交易手续费（进入 "囤积" 阶段）
+        // - 费用将累积到 currentFees，为下次购买做准备
         if (lastPunkSalePrice == 0) {
             IPunkStrategyHook(hookAddress).punksAreAccumulating();
         }
 
-        // Set last sale price to the punk price / 设置最后销售价格为 Punk 价格
+        /* ========== 步骤 12: 记录购买价格 ========== */
+        // 保存本次购买的 Punk 价格
+        // 这个值用于 processPunkSale() 函数验证销售金额
+        // 
+        // 【用途】
+        // 当 Punk 被卖出时，合约会收到 ETH
+        // processPunkSale() 会检查收到的 ETH 是否 > lastPunkSalePrice
+        // 以确认这是一次真实的 Punk 销售
         lastPunkSalePrice = minValue;
 
+        /* ========== 返回值 ========== */
+        // 返回购买价格，供链下监控使用
         return lastPunkSalePrice;
+        
+        /* ========== 最终结果 ========== */
+        // ✅ Punk 已购买并转移到本合约
+        // ✅ Punk 已重新挂单，价格提高 20%（或配置的乘数）
+        // ✅ Bot 获得 0.01 ETH 奖励
+        // ✅ currentFees 减少（Punk 价格 + 奖励）
+        // ✅ 如果是首次购买，Hook 开始收费
+        // ✅ 等待下一个买家购买转售的 Punk
     }
 
     /// @notice Processes a punk sale by checking for new ETH, rewarding caller, and burning tokens
@@ -248,28 +356,172 @@ contract PunkStrategy is ERC20, Ownable, ReentrancyGuard {
     /// @dev Verifies excess ETH above currentFees matches a punk sale, rewards caller, burns tokens with remaining ETH
     /// @dev 验证超出 currentFees 的 ETH 是否匹配 Punk 销售，奖励调用者，用剩余 ETH 销毁代币
     /// @return The amount of ETH processed from the sale / 从销售中处理的 ETH 数量
+    /// 
+    /// 【函数详解】
+    /// 这是协议的另一个核心执行函数，负责处理 Punk 转售后的收益。
+    /// 
+    /// 【触发时机】
+    /// - 当有买家从本合约购买 Punk 时，CryptoPunks 会将 ETH 发送到本合约
+    /// - 合约的 ETH 余额会增加（address(this).balance 上升）
+    /// - Bot 检测到余额变化后，调用此函数处理收益
+    /// 
+    /// 【资金流向】
+    /// 1. 买家支付的 ETH → 本合约
+    /// 2. 扣除 Bot 奖励（0.01 ETH）
+    /// 3. 剩余 ETH 用于在 Uniswap 买入 PNKSTR 代币
+    /// 4. 买入的代币发送到死亡地址（0x...dEaD），永久销毁
+    /// 
+    /// 【通缩机制】
+    /// 每次 Punk 销售都会减少 PNKSTR 的流通供应量，推动代币价格上涨
+    /// 
+    /// 【Hook 同步】
+    /// 处理完成后，Hook 进入 48 小时冷却期，暂停收取交易手续费
     function processPunkSale() external nonReentrant returns (uint256) {
-        // Must have bought at least one punk / 必须至少购买过一个 Punk
+        /* ========== 步骤 1: 检查协议状态 ========== */
+        // 验证协议是否已经购买过至少一个 Punk
+        // lastPunkSalePrice = 0 表示从未调用过 buyPunkAndRelist()
+        // 
+        // 【为什么需要这个检查？】
+        // - 如果从未购买 Punk，就不可能有转售收益
+        // - 防止误触发或恶意调用
         if (lastPunkSalePrice == 0) revert NoPunksBoughtYet();
 
-        // Calculate excess ETH in contract beyond currentFees / 计算合约中超出 currentFees 的 ETH
+        /* ========== 步骤 2: 计算超额 ETH ========== */
+        // 合约的总 ETH 余额包含两部分：
+        // 1. currentFees: 从 Uniswap 手续费累积的 ETH（用于购买 Punk）
+        // 2. Punk 销售收益: 买家支付的 ETH（新增加的部分）
+        // 
+        // excessEth = 总余额 - currentFees
+        // 即：销售收益 = 总余额中超出 currentFees 的部分
+        // 
+        // 【示例完整流程】
+        // T0: currentFees = 50 ETH，合约余额 = 50 ETH
+        // 
+        // T1: Bot 调用 buyPunkAndRelist()，用 10 ETH 买入 Punk
+        //     - 支付 10 ETH 给 CryptoPunks 合约
+        //     - currentFees -= 10.01 (包含 reward)
+        //     - currentFees = 39.99 ETH
+        //     - 合约余额 = 39.99 ETH（减少了 10.01 ETH）
+        // 
+        // T2: 买家从本合约购买 Punk，支付 12 ETH
+        //     - CryptoPunks 将 12 ETH 转入本合约
+        //     - currentFees 保持不变 = 39.99 ETH
+        //     - 合约余额 = 39.99 + 12 = 51.99 ETH
+        // 
+        // T3: Bot 调用 processPunkSale()
+        //     - excessEth = 51.99 - 39.99 = 12 ETH ✅
+        //     - 这 12 ETH 就是 Punk 转售的收益
         uint256 excessEth = address(this).balance - currentFees;
         
-        // Verify excess matches a punk sale / 验证超出部分是否匹配 Punk 销售
+        /* ========== 步骤 3: 验证是否为真实的 Punk 销售 ========== */
+        // 销售价格必须大于上次购买价格
+        // 这个检查确保：
+        // 1. 确实有 Punk 被卖出（否则余额不会增加这么多）
+        // 2. 防止误触发（比如有人直接向合约转 ETH）
+        // 
+        // 【示例验证】
+        // - lastPunkSalePrice = 10 ETH（我们以 10 ETH 买入）
+        // - priceMultiplier = 1200（转售价 = 10 × 1.2 = 12 ETH）
+        // - excessEth = 12 ETH > 10 ETH ✅ 验证通过
+        // 
+        // 【失败场景】
+        // - 如果只收到 5 ETH，说明不是完整的 Punk 销售
+        // - 可能是有人随意向合约转账，拒绝处理
         if (excessEth <= lastPunkSalePrice) revert NoSaleToProcess();
         
-        // Use remaining ETH to buy and burn tokens / 使用剩余 ETH 购买并销毁代币
+        /* ========== 步骤 4: 计算用于销毁的金额 ========== */
+        // 从销售收益中扣除 Bot 奖励
+        // 剩余的 ETH 全部用于购买并销毁代币
+        // 
+        // 【示例计算】
+        // - excessEth = 12 ETH（销售收益）
+        // - reward = 0.01 ETH（Bot 奖励）
+        // - burnAmount = 12 - 0.01 = 11.99 ETH
+        // 
+        // 【通缩效果】
+        // 11.99 ETH 将在 Uniswap 购买 PNKSTR 代币
+        // 购买的代币发送到 0x...dEaD 地址，永久锁定
+        // 这减少了流通供应量，理论上推动价格上涨
         uint256 burnAmount = excessEth - reward;
+        
+        /* ========== 步骤 5: 购买并销毁代币 ========== */
+        // 调用内部函数 _buyAndBurnTokens()
+        // 
+        // 【内部流程】（见 _buyAndBurnTokens 函数）
+        // 1. 在 Uniswap V4 池中用 ETH 交换 PNKSTR
+        // 2. 交换得到的代币直接发送到死亡地址（DEADADDRESS）
+        // 3. 死亡地址的代币永远无法使用，等同于销毁
+        // 
+        // 【价格影响】
+        // - 在 Uniswap 买入代币 → 池中 ETH 增加，代币减少
+        // - 导致代币价格上涨（AMM 定价机制）
+        // - 同时流通供应量永久减少（代币被销毁）
         _buyAndBurnTokens(burnAmount);
 
-        // Set fee cooldown on hook / 在 hook 上设置费用冷却
+        /* ========== 步骤 6: 设置 Hook 冷却期 ========== */
+        // 通知 Hook 合约进入 48 小时冷却期
+        // 
+        // 【冷却机制】
+        // - Hook 在冷却期内不收取交易手续费
+        // - 给市场时间消化 Punk 销售事件
+        // - 防止费用累积过快导致流动性问题
+        // 
+        // 【Hook 状态变化】
+        // feeCooldown() 会在 PunkStrategyHook 合约中：
+        // 1. 设置 lastSaleTimestamp = block.timestamp（记录销售时间）
+        // 2. beforeSwap() 会检查冷却期，暂时返回 0 手续费
+        // 3. 48 小时后，自动恢复收费
         IPunkStrategyHook(hookAddress).feeCooldown();
         
-        // Send reward to caller after burn completes / 销毁完成后向调用者发送奖励
+        /* ========== 步骤 7: 支付 Bot 奖励 ========== */
+        // 向调用者发送奖励（默认 0.01 ETH）
+        // 使用 forceSafeTransferETH 确保转账成功
+        // 
+        // 【原子性保证】
+        // ⚠️ 重要：整个函数的所有操作是原子性的
+        // ✅ 如果奖励发送失败 → 整个交易回滚（包括步骤 5 的代币销毁）
+        // ✅ 不存在"部分成功"的情况 → 要么全部成功，要么全部失败
+        // 
+        // 【支付顺序设计】
+        // 奖励放在销毁之后的原因：
+        // 1. 逻辑清晰：主要功能（销毁）优先执行
+        // 2. 调试友好：如果失败在奖励阶段，更容易定位问题（通常是 ETH 余额不足）
+        // 3. 但无论如何，由于原子性，任何步骤失败都会导致全部回滚
+        // 
+        // 【Bot 激励】
+        // - 成功调用者获得 0.01 ETH
+        // - 鼓励 Bot 及时处理 Punk 销售
+        // - 多个 Bot 竞争，Gas 高者优先
         SafeTransferLib.forceSafeTransferETH(msg.sender, reward);
         
+        /* ========== 步骤 8: 触发事件 ========== */
+        // 记录销售事件，方便链下监控和分析
+        // excessEth = 销售收益总额（包含奖励部分）
         emit ProtocolFeesFromSales(excessEth);
+        
+        /* ========== 返回值 ========== */
+        // 返回处理的 ETH 总额，供链下系统使用
         return excessEth;
+        
+        /* ========== 最终结果 ========== */
+        // ✅ Punk 销售收益已处理
+        // ✅ 11.99 ETH 用于购买 PNKSTR 代币
+        // ✅ 购买的代币已发送到死亡地址（永久销毁）
+        // ✅ Bot 获得 0.01 ETH 奖励
+        // ✅ Hook 进入 48 小时冷却期（暂停收费）
+        // ✅ PNKSTR 流通供应量减少
+        // ✅ 代币价格在 Uniswap 上涨（买入压力）
+        // 
+        // 【完整循环】
+        // 1. Uniswap 交易手续费 → currentFees 累积
+        // 2. Bot 调用 buyPunkAndRelist() → 购买 Punk
+        // 3. Punk 转售给买家 → 收到更多 ETH
+        // 4. Bot 调用 processPunkSale() → 销毁代币
+        // 5. 48 小时后 Hook 恢复收费 → 回到步骤 1
+        // 
+        // 【永动机制】
+        // 只要 Uniswap 池有交易量，这个循环就会持续运行
+        // 不断购买和销售 Punk，持续销毁代币供应
     }
 
     /// @notice Checks if there is ETH from a punk sale
